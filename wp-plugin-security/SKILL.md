@@ -31,6 +31,7 @@ Reviewing only what changed is how a flaw survives for years while every release
 - **A review that only follows new data cannot find old flaws.** Rotate: each review takes one whole subsystem and reads it end to end, even if nothing in it changed. And state in writing what the review did **not** cover, so the next one starts there instead of repeating the same blind spot.
 - **Checks catch regressions, not original design.** A flaw that was born with the feature never appears in a diff, and no mechanical check has a reason to see it. Whenever a module is touched, ask two questions by hand: which data in the request is chosen by the caller, and which security decisions are taken with it. And when a pattern is learned, sweep the whole codebase for it, not only the place where it showed up.
 - **Repairing something that never worked wakes up what was asleep behind it.** A loop that did not iterate, a deletion that did not delete: once it works, every latent flaw in what that code touches becomes real. Audit the revived function as if it were new, and re-read the list of deferred issues, because "this change does not make it worse" stops being true when the change makes a deferred path run for the first time.
+- **Changing who can write a value changes every place it is printed.** Giving a role access to the settings, opening a form to customers or visitors, or letting a subsite administrator reach a screen does not touch a single output line, so no diff shows it. Review each output of that value again, asking who writes it now (see "`wp_kses_post()` is a filter, not an escape" below).
 
 ## Reference files
 
@@ -269,7 +270,7 @@ Escape output data **as late as possible**, immediately when echoing.
 | `esc_textarea()` | Content inside textarea |
 | `esc_xml()` | XML content |
 | `wp_kses()` | HTML with custom allowed tags |
-| `wp_kses_post()` | HTML allowed in post content |
+| `wp_kses_post()` | HTML written by someone who has `unfiltered_html`, or markup the plugin builds from escaped values. Not for text anyone else stored: it keeps `div`, `id` and `class` |
 | `wp_kses_data()` | HTML allowed in comments |
 
 ### Escaping examples
@@ -293,7 +294,7 @@ Escape output data **as late as possible**, immediately when echoing.
 // Textarea content
 <textarea><?php echo esc_textarea( $content ); ?></textarea>
 
-// HTML content (preserves allowed HTML)
+// HTML written by an author who has unfiltered_html (preserves allowed HTML)
 <div><?php echo wp_kses_post( $html_content ); ?></div>
 ```
 
@@ -316,8 +317,8 @@ echo '<a href="' . esc_url( $url ) . '">' . esc_html( $text ) . '</a>';
 The wordpress.org review team **rejects** `echo my_helper()` even if `my_helper()` already escapes every value internally. Late escaping must be visible at the `echo` call site. There are three valid options depending on what the helper returns:
 
 ```php
-// HELPER RETURNS SIMPLE HTML (spans, links, basic tags)
-// Wrap the echo in wp_kses_post():
+// HELPER RETURNS SIMPLE HTML THE PLUGIN BUILT ITSELF (spans, links, basic tags,
+// every value escaped inside). Wrap the echo in wp_kses_post():
 echo wp_kses_post( ayudawp_render_status_badge( $post_id ) );
 
 // HELPER RETURNS HTML THAT wp_kses_post() WOULD STRIP (forms, inputs, selects, buttons)
@@ -355,6 +356,8 @@ echo wp_kses( wp_dropdown_pages( array( 'echo' => 0, /* ... */ ) ), $allowed );
 
 The "escaped internally" comment with a `phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped` is a **rejection trigger** in the manual review, regardless of whether the helper does escape correctly. Refactor instead of suppressing.
 
+The `wp_kses_post()` wrap is safe in the first case because the plugin wrote the markup and escaped each value inside it. It stops being safe when the helper passes through text that someone else stored. Then that text goes through `esc_html()` inside the helper, or the wrap is a `wp_kses()` with a short list (see the next sections).
+
 ### Escaping with localization
 
 Use combined escape + localization functions:
@@ -380,7 +383,7 @@ Available combined functions:
 
 - **Never use `__()` or `_e()` without escaping** - they do not escape output
 - **`esc_url_raw()` is NOT an escaping function** - it's for sanitizing URLs for storage
-- Use `wp_kses_post()` or `wp_kses()` for HTML output, NOT `esc_html()` which strips HTML
+- For HTML output use `wp_kses()` with an allowlist, or `wp_kses_post()` only when whoever wrote that HTML has `unfiltered_html`. `esc_html()` does not keep HTML: it encodes the tags, which is what you want for plain text
 - When escaping HTML attributes, escape the entire value, not parts
 
 ```php
@@ -413,6 +416,39 @@ In one audited plugin this was XSS reachable by a contributor through a shortcod
 "Whoever prints it will escape it" does not finish a review, in the same way that "it is already sanitized" does not. The escaping of the document title is a callback that core hooks on the `document_title` filter at priority 10, not a line inside `wp_get_document_title()`. A value returned through the `pre_get_document_title` short-circuit, or added on `document_title` or `wp_title` at priority 10 or above, is printed raw inside `<title>`. Priority 10 is the default: only a callback hooked below it runs before core's `esc_html`. Escape it in the plugin.
 
 The table of which entry points are escaped, the emitters and how to check it against the installed core: `references/registered-meta-and-core-filters.md`.
+
+### `wp_kses_post()` is a filter, not an escape
+
+`wp_kses_post()` keeps whatever an author may put in a post: `div`, `span`, `id`, `class`, `style` and the rest. That is right for HTML written by someone who already has `unfiltered_html`, and for markup the plugin builds itself with every value escaped inside. For text stored by anyone else it lets a stored attack through. That covers a visitor on a public form, a customer, a role the plugin grants access to, and the administrator of a subsite, who does not have `unfiltered_html` on a multisite network.
+
+- **The sanitizer does not stop it.** `sanitize_text_field()` and `sanitize_textarea_field()` leave `< div id=x>` alone when a space, a tab or a carriage return follows the `<`, because `strip_tags()` sees no tag there. kses accepts that whitespace and rebuilds a real `<div id="x">`, both when `wp_insert_post()` stores the text for a user without `unfiltered_html` and when `wp_kses_post()` prints it. A newline right after the `<` is escaped by the sanitizer itself (measured on WordPress 7.1.5).
+- **An `id` or a `class` is enough.** Core admin scripts act on elements they expect to find in the page. `tags-box.js` reads the `id` of a `.tagsdiv` and concatenates it into HTML, on the post editor and on the WooCommerce order screen with HPOS. No `<script>` and no event attribute is needed in the stored text, so no sniff and no list of known payloads sees it.
+- **Someone else may print it for you.** WooCommerce prints order notes through `wp_kses_post()`, so a note composed from a visitor's text carries the same flaw even if the plugin never prints it. Escape that text when composing the note.
+
+For every HTML output, ask who writes the value and whether they have `unfiltered_html`.
+
+```php
+// Text a visitor or a limited role wrote: escape it, keep the paragraphs.
+echo wp_kses( wpautop( esc_html( $stored_text ) ), array( 'p' => array(), 'br' => array() ) );
+
+// HTML a limited role may format: a short list, with no id, class or style.
+$allowed = array(
+    'a'      => array( 'href' => true, 'title' => true, 'target' => true, 'rel' => true ),
+    'p'      => array(),
+    'br'     => array(),
+    'strong' => array(),
+    'em'     => array(),
+    'ul'     => array(),
+    'ol'     => array(),
+    'li'     => array(),
+);
+echo wp_kses( $stored_html, $allowed );
+
+// WRONG for both: keeps div, id and class
+echo wp_kses_post( $stored_text );
+```
+
+The test that catches it writes `< div id=x class=y>` through the real entry point and checks that no `id` and no `class` survive in the real output. The usual payloads (`<script>`, `onerror`, quotes) do not replace it, because the sanitizer removes all of them: this is two parsers reading the same `<` differently, not a forbidden character. In two audited plugins this was a stored XSS that had passed every gate, one of them reachable by any guest buyer through a public form.
 
 ### Custom HTML escaping with wp_kses
 
@@ -1121,6 +1157,8 @@ A time-based protection is tested when it has been seen acting on the next reque
 - [ ] Translation functions are escaped (`esc_html__()` not `__()`)
 - [ ] No dynamic value reaches tag-name position without an allowlist
 - [ ] Values returned through `pre_get_document_title`, or hooked on `document_title` or `wp_title` at priority 10 or above, are escaped in the plugin
+- [ ] Every `wp_kses_post()` prints HTML whose writer has `unfiltered_html`, or markup the plugin built from escaped values; text anyone else stored goes through `esc_html()` or a `wp_kses()` list with no `id`, `class` or `style`
+- [ ] Every free-text value stored by someone without `unfiltered_html` and shown in the admin has a test that writes `< div id=x class=y>` through the real entry point
 
 ### Authentication & authorization
 
@@ -1165,7 +1203,7 @@ A time-based protection is tested when it has been seen acting on the next reque
 
 - [ ] No `phpcs:ignore` / `phpcs:disable` on any `WordPress.Security.*` sniff
 - [ ] No `phpcs:ignore` on `EscapeOutput.OutputNotEscaped` — refactor instead
-- [ ] Every `echo helper()` either wraps in `wp_kses_post()` / `wp_kses()` or the helper echoes directly
+- [ ] Every `echo helper()` either wraps in `wp_kses_post()` / `wp_kses()` or the helper echoes directly, and a `wp_kses_post()` wrap only carries markup the plugin built or HTML from someone with `unfiltered_html`
 - [ ] Every `$_GET` read on a feedback flag is gated by an explicit `wp_verify_nonce()`
 - [ ] Every nonce check has a literal `exit;` (or `return;`) after the redirect, in the same scope as the read
 - [ ] Callbacks attached to hooks that "already verify a nonce" verify it themselves anyway
@@ -1203,7 +1241,7 @@ When a blocked-release email arrives, sort the findings before touching anything
 
 | Sniff | Real fix instead of `phpcs:ignore` |
 |-------|------------------------------------|
-| `WordPress.Security.EscapeOutput.OutputNotEscaped` | `wp_kses_post()` for simple HTML, `wp_kses()` with an allowlist for HTML with forms/inputs, or refactor the helper to echo directly with internal escaping. |
+| `WordPress.Security.EscapeOutput.OutputNotEscaped` | `wp_kses_post()` for simple HTML the plugin built itself (never for text someone else stored), `wp_kses()` with an allowlist for HTML with forms/inputs, or refactor the helper to echo directly with internal escaping. |
 | `WordPress.Security.NonceVerification.Recommended` (on `$_GET`) | Add a `_wpnonce` to the URL the emitter generates; verify it in the reader before reading any other query arg. |
 | `WordPress.Security.NonceVerification.Missing` (on `$_POST`) | Verify the parent hook's nonce explicitly inside the callback, even when the parent verifies it before firing. Add `exit;` literal after redirects. |
 | `WordPress.Security.ValidatedSanitizedInput.MissingUnslash` | Add `wp_unslash()` before sanitizing every superglobal read. |

@@ -27,8 +27,8 @@ Decide the level when the release starts and write it down. Applying the full pr
 
 | Level | When | What it takes |
 |---|---|---|
-| 1. Ordinary change | Texts, interface, settings, small fixes | Steps 2 and 5. No cross-review. Compare each tool's output with the previous release: only a **new** result has to be analysed in writing |
-| 2. Sensitive change | User input, capabilities, files shared by a network (`.htaccess`, `wp-config.php`), authentication, caches that serve content, the gate tools themselves | Level 1, plus step 3, plus **one** bounded cross-review. A second round only if the first finds a flaw of medium severity or higher in shipped code. Two rounds at most |
+| 1. Ordinary change | Texts, interface, settings that do not change who writes what, small fixes | Steps 2 and 5. No cross-review. Compare each tool's output with the previous release: only a **new** result has to be analysed in writing |
+| 2. Sensitive change | User input, capabilities, who can write a value that someone else sees (a role setting, a customer or visitor form, a screen a subsite administrator reaches), files shared by a network (`.htaccess`, `wp-config.php`), authentication, caches that serve content, the gate tools themselves | Level 1, plus step 3, plus **one** bounded cross-review. A second round only if the first finds a flaw of medium severity or higher in shipped code. Two rounds at most |
 | 3. Security plugin, or a published vulnerability | Always for a plugin whose function is security; any plugin after a CVE | Chained blind rounds. If a round forces shipped code to be redone, the result is reviewed again. The chain stops when a round finds nothing in shipped code and its findings stay in the test harness or the changelog |
 
 At any level:
@@ -78,6 +78,16 @@ wp plugin check your-plugin-slug
 
 # 9. Your permanent harness (see below)
 bash tests/security/run-all.sh
+
+# 10. HTML printed through kses or the_content, compared with the previous release, without line numbers or
+#     comments so that the diff only shows what changed. Every new row answers in writing: who writes this
+#     value, and do they have unfiltered_html? (SKILL.md, "wp_kses_post() is a filter, not an escape")
+PREV=../tags/2.4.0   # the previous published release
+K=$(mktemp -d); for d in "$PREV" .; do
+  command grep -rnE --include='*.php' "wp_kses(_post|_data)? *\(|apply_filters *\( *['\"]the_content['\"]" "$d" \
+    | sed -E "s#^$d/##; s/:[0-9]+:/:/" | command grep -vE '^[^:]+:[[:space:]]*(//|#|/?\*)' | sort \
+    > "$K/$([ "$d" = . ] && echo current || echo previous).txt"
+done; diff "$K/previous.txt" "$K/current.txt"
 ```
 
 Check a zero before believing it. Each grep above has returned a false zero at some point because of an escaping mistake: an unescaped parenthesis that `grep -E` read as an open group, a character class that matched nothing, a `\|` that the local `grep` did not understand. Run the real command once on lines you know must match:
@@ -86,12 +96,16 @@ Check a zero before believing it. Each grep above has returned a false zero at s
 mkdir -p /tmp/canary && printf '%s\n' "<?php" "echo '<' . esc_attr( \$tag );" "echo '<' . \$tag;" "echo \$_GET['x'];" > /tmp/canary/a.php
 grep -rnE --include='*.php' "'<' \. esc_attr|'<' \. \\\$|echo \\\$_(GET|POST|REQUEST)" /tmp/canary | wc -l   # must print 3
 printf '%s\n' '<?php' '// phpcs:disable' > /tmp/canary/b.php   # the loop of check 5, run on /tmp/canary, must report b.php
+printf '%s\n' '<?php' 'echo wp_kses_post( $note );' '// wp_kses_post( $x ) in a comment' > /tmp/canary/c.php
+command grep -rnE --include='*.php' "wp_kses(_post|_data)? *\(" /tmp/canary | sed -E 's/:[0-9]+:/:/' \
+  | command grep -vE '^[^:]+:[[:space:]]*(//|#|/?\*)' | wc -l   # the filter of check 10: must print 1
 ```
 
 And know what each one cannot see, so that its zero is not read as more than it is:
 
 - Check 1 only finds the single-quoted concatenation. The same mistake written with `printf( '<%s>', esc_attr( $tag ) )` or with double quotes is invisible to it. It is a net for the commonest shape, not a proof
 - The loop of check 5 counts a directive that sits right at the start of a comment (`//`, `#`, `/*` or a ` * ` line of a docblock), in any letter case, with or without the `@` that PHPCS also accepts, and also after code on the same line. Requiring it at the start of the comment is what keeps a mention in prose from counting. A file where the counts balance can still have a sniff switched off for good, because an `enable` may close a different sniff from the one the `disable` opened: read what each one closes
+- Check 10 does not see a change in who writes a value when the output line stays the same (step 3, question 7 covers it), an `echo` of stored HTML under a `phpcs:ignore` (which `audit-suppressions.php` ranks high), or kses passed by name as a `sanitize_callback`, which is the storing side. The first time it runs, every row is new: classify them all once
 
 ### The entry-point inventory
 
@@ -114,7 +128,8 @@ For level 2 and above, and at level 1 only when the change touches the area. Ans
 4. **Which data in the request is chosen by the caller, and what is decided with it?**
 5. **Does anything store, export or email a copy of something that carries secrets?**
 6. **Does this release repair something that never worked?** A loop that did not iterate, a deletion that did not delete, a comparison that did not compare. Audit the revived function as if it were new, because for users it is. And cross the list of deferred issues with what the release fixes: a deferred note that says "this does not make it worse" expires the moment something that feeds it is touched. In one release, fixing a session limit that had never closed anything turned a known, deferred design flaw into a real one, and the review that read the deferred note still approved it.
-7. **What did this review not look at?** Write it down, so that the next one starts there instead of repeating the same blind spot.
+7. **Who writes each value this release prints as HTML, and do they have `unfiltered_html`?** For every new row of check 10, and for every output of a value whose writers this release widens (a role given access, a form opened to customers or visitors, a screen a subsite administrator now reaches). Those outputs do not change, so no diff shows them. `wp_kses_post()` keeps `div`, `id` and `class`, which is enough for a core admin script to run code.
+8. **What did this review not look at?** Write it down, so that the next one starts there instead of repeating the same blind spot.
 
 ## Step 4: cross-review
 
@@ -132,7 +147,7 @@ A gate without a number has not been passed. Prose such as "security reviewed, a
 Gates 2.4.1 (level 1, 50 min): escapers 5 functions, 0 FAIL · entry points 59, 4 alerts justified ·
 registered meta 11, all with a named sanitizer · security suppressions 60, 0 without justification,
 0 disable left open, the 27 in authentication files re-read · header reads 16, 0 decide ·
-Plugin Check 0/0 · harness 42 cells pass.
+kses outputs 28, 2 new, both written by roles with unfiltered_html · Plugin Check 0/0 · harness 42 cells pass.
 Not looked at: the block editor script, the uninstall routine.
 ```
 
@@ -148,7 +163,7 @@ Each of these was learned from a gate that reported green while the flaw was the
 - **A detector looks for the character that breaks the context, not for the name of the payload.** Searching the output for `onload=X` reported a failure inside `&lt;svg onload=X&gt;`, which is harmless. Look for the real `<`, or the real quote that closes the attribute.
 - **Before concluding that a fix does not work, confirm that the code you think is running is the code running.** Seen on the same day: OPcache still serving the previous copy, because `rsync -a` preserves modification times (touch the files after deploying and wait a few seconds); a whole matrix failing because the scenario was not set up (the active theme was not the one under test); admin renders returning a 55-byte error because admin classes are not loaded under WP-CLI, where `is_admin()` is false. Each row of a test should print the version and the scenario it measured, read from the response itself, and the harness should tell apart "the code fails", "the environment is missing" and "the scenario is not set up".
 - **Measure the effect, not the write.** A login lockout was tested for 73 releases by checking that the row was written, and never by checking that the next request was blocked. It only worked on sites set to UTC.
-- **Write dismissals down, with the argument and the date.** A dismissed finding is a security decision. Record the exact link in the chain that does not hold, not "reviewed, does not apply", and do not reopen it without new evidence. A dismissal that rests on "it needs an unusual configuration" is not closed until you have checked what exactly is needed: in one case it was a native checkbox in Network Settings.
+- **Write dismissals down, with the argument and the date.** A dismissed finding is a security decision. Record the exact link in the chain that does not hold, not "reviewed, does not apply", and do not reopen it without new evidence. A dismissal that rests on "it needs an unusual configuration" is not closed until you have checked what exactly is needed: in one case it was a native checkbox in Network Settings. And say which question the dismissal answers, because it closes that question and not the module. The handlers of a public form were dismissed because they had no capability check by design; the list of dismissals read as "form reviewed", and a stored XSS lived in what the form saved.
 - **Do not rely on a gate you have not run.** Documentation that describes a check that was never built is worse than none, because it feeds reasoning such as "the manifest would have caught that".
 - **Keep the artifacts.** Reports go in a known folder with the date in the name. An audit whose report is gone cannot tell the next one what it covered.
 
@@ -159,6 +174,7 @@ Tests that protect a behaviour are run at every release, not merely kept.
 - They live in one place that is not named after a version, for example `tests/security/`, with a single `run-all.sh`. Tests left in a folder called after a release are never run again.
 - **Every proof of concept of a published vulnerability becomes a permanent test the same day.** Its value is not showing today's flaw but catching the regression a year from now. It has to fail against the vulnerable tag and pass against the current code.
 - A time-based protection (lockout, expiry, rate limit) is tested by watching it act on the next request, on a site whose timezone is not UTC.
+- Every free-text value that someone without `unfiltered_html` stores, and that the admin shows, has a test that writes `< div id=x class=y>` through the real entry point and checks that no `id` and no `class` survive in the real output. A matrix of the usual payloads does not replace it: the sanitizer removes them all, and a matrix only catches what its author imagined.
 - The harness is not shipped in the plugin zip.
 
 ## The wordpress.org automated security review
