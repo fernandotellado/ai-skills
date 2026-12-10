@@ -58,7 +58,7 @@ secret
 EOT
 );                                                             // heredoc
 // define( 'OLD_PASSWORD', 'secret' );                         // commented out, still on disk
-require '/home/user/secret-token/config.php';                  // a path can carry one too
+require '/srv/secret-token/config.php';                        // a path can carry one too
 ```
 
 Reading the file with `token_get_all()` and replacing every string token handles all of them, because it does not depend on recognising the name. What stays readable is what names a thing rather than holds it: the first argument of `define()`, array keys, and the values on the short readable list.
